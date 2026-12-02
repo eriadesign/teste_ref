@@ -741,6 +741,12 @@
   .drawer-head .spacer { flex: 1; }
   .drawer-body { flex: 1; min-height: 0; overflow-y: auto; }
   .drawer-cover { width: 100%; }
+  .cover-actions {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    padding: 12px 20px 0;
+  }
+  .cover-actions .btn { padding-block: 6px; font-size: 12px; }
+  .cover-actions-hint { font-size: 11px; color: var(--text-faint); }
   .drawer-content { display: flex; flex-direction: column; gap: 20px; padding: 20px; }
 
   .drawer-title {
@@ -2445,7 +2451,7 @@
       // sozinho, um navegador que perdeu a capa — volta inteira.
       let healed = 0;
       for (const item of state.items.slice()) {
-        if (item.imageBlob) continue;
+        if (item.imageBlob || item.capaRemovida) continue;
         let name = index.get(item.id);
         const pending = item.image && baseName(item.image);
         if (!name && pending && exists(pending) && !owners.has(lower(pending))) {
@@ -2993,6 +2999,8 @@
         if (vault.index.has(item.id)) present.add(lower(vault.index.get(item.id)));
         continue;
       }
+      // Link cuja capa você tirou: o arquivo antigo dela não volta sozinho.
+      if (item.capaRemovida) continue;
       claim(lower(item.id), item);
       if (item.image) claim(lower(baseName(item.image)), item);
       if (vault.index.has(item.id)) claim(lower(vault.index.get(item.id)), item);
@@ -3533,11 +3541,16 @@ Referência mental: calculadoras de preço de infra. Menos escolha, mais respost
 
     if (aspect === "square") box.style.aspectRatio = "1";
     else if (aspect === "video") box.style.aspectRatio = "16 / 9";
+    // Capa que você escolheu pra um link: fica no formato dos outros links,
+    // mostrando o topo da imagem (onde fica o cabeçalho de um print de página).
+    else if (url && item.kind === "link") box.style.aspectRatio = "16 / 10";
     else if (url && item.imageRatio) box.style.aspectRatio = String(item.imageRatio);
 
     if (url) {
       // draggable=false: arrastar a capa dentro da página criava uma cópia da imagem.
-      box.append(el("img", { src: url, alt: "", loading: "lazy", decoding: "async", draggable: "false" }));
+      const img = el("img", { src: url, alt: "", loading: "lazy", decoding: "async", draggable: "false" });
+      if (item.kind === "link") img.style.objectPosition = "top center";
+      box.append(img);
       return box;
     }
 
@@ -4100,6 +4113,62 @@ Referência mental: calculadoras de preço de infra. Menos escolha, mais respost
     return (detailOrder || visibleItems().map((item) => item.id)).filter((id) => alive.has(id));
   }
 
+  /**
+   * A capa que você escolhe pra um link, no lugar da gerada. É uma edição de
+   * verdade: vai pra pasta do acervo junto com as outras imagens. Tirar a capa
+   * volta à gerada, e a marca `capaRemovida` impede a pasta de devolvê-la.
+   */
+  async function setLinkCover(id, file) {
+    const item = state.items.find((i) => i.id === id);
+    if (!item || item.kind !== "link") return false;
+    if (!file) {
+      releaseCover(id);
+      await updateItem(id, { imageBlob: undefined, imageRatio: undefined, image: undefined, capaRemovida: true });
+      afterEdit();
+      toast("A capa gerada voltou para o link", { tone: "info" });
+      return true;
+    }
+    if (!/^image\//.test(file.type || "")) {
+      toast("Essa capa precisa ser uma imagem", { tone: "error" });
+      return false;
+    }
+    // SVG e GIF entram como estão: redesenhar no canvas perderia o vetor e a animação.
+    const isVector = file.type === "image/svg+xml" || file.type === "image/gif";
+    const { blob, ratio } = isVector ? { blob: await inMemory(file), ratio: undefined } : await compressImage(file);
+    releaseCover(id);
+    await updateItem(id, { imageBlob: blob, imageRatio: ratio || await imageRatioOf(blob),
+      image: undefined, capaRemovida: undefined });
+    afterEdit();
+    toast(item.imageBlob ? "Capa trocada" : "Capa adicionada ao link", { tone: "success" });
+    return true;
+  }
+
+  /** O link aberto no painel, se for um link — é dele a imagem colada ou solta. */
+  function detailLink() {
+    if (!state.detailId) return null;
+    const item = state.items.find((i) => i.id === state.detailId);
+    return item && item.kind === "link" ? item : null;
+  }
+
+  /** Embaixo da capa de um link: escolher, trocar ou tirar a sua capa. */
+  function linkCoverActions(item) {
+    const picker = el("input", { type: "file", accept: "image/*", hidden: true });
+    picker.addEventListener("change", async () => {
+      const file = picker.files && picker.files[0];
+      picker.value = "";
+      if (file) await setLinkCover(item.id, file);
+    });
+    const has = Boolean(item.imageBlob);
+    return el("div", { class: "cover-actions" }, [
+      el("button", { class: "btn btn-ghost", dataset: { field: "cover-pick" }, onclick: () => picker.click() },
+        [svg(ICON.image, 14), has ? "Trocar capa" : "Adicionar capa"]),
+      has ? el("button", { class: "btn btn-ghost", dataset: { field: "cover-remove" },
+        onclick: () => setLinkCover(item.id, null) }, [svg(ICON.trash, 14), "Usar capa gerada"]) : null,
+      el("span", { class: "cover-actions-hint", text: "ou cole (Ctrl+V) ou arraste uma imagem aqui" }),
+      picker,
+    ]);
+  }
+
   /** No painel de uma imagem que não veio junto: como trazê-la de volta. */
   function missingImageBox(item) {
     const picker = el("input", { type: "file", accept: "image/*", hidden: true });
@@ -4220,6 +4289,7 @@ Referência mental: calculadoras de preço de infra. Menos escolha, mais respost
       const box = cover(item, { aspect: "auto" });
       box.classList.add("drawer-cover");
       body.append(box);
+      if (item.kind === "link") body.append(linkCoverActions(item));
     } else if (item.kind === "image") {
       body.append(missingImageBox(item));
     }
@@ -5401,7 +5471,8 @@ Referência mental: calculadoras de preço de infra. Menos escolha, mais respost
       dropzone = el("div", { class: "dropzone" }, [
         el("div", {}, [
           svg(ICON.image, 30),
-          el("p", { text: "Solte para salvar no acervo" }),
+          el("p", { text: detailLink() && overlayStack.length === 1
+            ? "Solte para usar como capa deste link" : "Solte para salvar no acervo" }),
         ]),
       ]);
       document.body.append(dropzone);
@@ -5536,7 +5607,13 @@ Referência mental: calculadoras de preço de infra. Menos escolha, mais respost
     });
 
     window.addEventListener("paste", async (event) => {
-      if (isTyping(event.target) || overlayStack.length) return;
+      if (isTyping(event.target)) return;
+      // Com o painel de um link aberto, a imagem colada vira a capa dele.
+      const link = detailLink();
+      const pastedImage = link && overlayStack.length === 1 &&
+        [...(event.clipboardData ? event.clipboardData.files : [])].find((file) => /^image\//.test(file.type));
+      if (pastedImage) { event.preventDefault(); await setLinkCover(link.id, pastedImage); return; }
+      if (overlayStack.length) return;
 
       const files = [...(event.clipboardData ? event.clipboardData.files : [])];
       if (files.length) { event.preventDefault(); await handleFiles(files); return; }
@@ -5593,6 +5670,9 @@ Referência mental: calculadoras de preço de infra. Menos escolha, mais respost
       dragDepth = 0;
       showDropzone(false);
       const files = [...event.dataTransfer.files];
+      const link = detailLink();
+      const dropped = link && overlayStack.length === 1 && files.find((file) => /^image\//.test(file.type));
+      if (dropped) { await setLinkCover(link.id, dropped); return; }
       if (files.length) await handleFiles(files);
     });
 
